@@ -872,7 +872,7 @@ impl OutboundGroupProtocol {
         GroupHealthCheck {
             url,
             interval,
-            lazy: lazy.unwrap_or_default(),
+            lazy: lazy.unwrap_or(true),
         }
     }
 }
@@ -1367,6 +1367,28 @@ mod smart_tests {
             ))?;
             assert_eq!(group.health_check().interval, expected, "{interval}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn group_health_check_defaults_to_lazy() -> anyhow::Result<()> {
+        for yaml in [
+            "{type: url-test, name: u, proxies: [DIRECT], url: 'http://a/', \
+             interval: 300}",
+            "{type: fallback, name: f, proxies: [DIRECT], url: 'http://a/', \
+             interval: 300}",
+            "{type: load-balance, name: l, proxies: [DIRECT], url: 'http://a/', \
+             interval: 300}",
+            "{type: smart, name: s, proxies: [DIRECT]}",
+        ] {
+            let group: OutboundGroupProtocol = serde_yaml::from_str(yaml)?;
+            assert!(group.health_check().lazy, "{yaml}");
+        }
+        let eager: OutboundGroupProtocol = serde_yaml::from_str(
+            "{type: url-test, name: u, proxies: [DIRECT], url: 'http://a/', \
+             interval: 300, lazy: false}",
+        )?;
+        assert!(!eager.health_check().lazy);
         Ok(())
     }
 }

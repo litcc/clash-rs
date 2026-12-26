@@ -101,7 +101,7 @@ impl ProxySetProvider {
                     hc.update(input.clone()).await;
                     *proxies = input;
                     drop(proxies);
-                    if hc.auto() {
+                    if hc.should_check_now() {
                         tokio::spawn(async move {
                             hc.cancel_token()
                                 .run_until_cancelled(hc.check(false))

@@ -1327,13 +1327,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_health_check_honors_enable() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn provider_health_check_honors_enable() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("provider.yaml"),
             "proxies: [{name: a, type: socks5, server: 127.0.0.1, port: 1}]",
-        )
-        .unwrap();
+        )?;
 
         for enable in [true, false] {
             let proxy_health =
@@ -1341,25 +1342,34 @@ mod tests {
             let provider = serde_yaml::from_str::<HashMap<String, _>>(&format!(
                 "{{name: p, type: file, path: provider.yaml, health-check: \
                  {{enable: {enable}, interval: 300}}}}"
-            ))
-            .unwrap();
+            ))?;
             let mut node = MockDummyOutboundHandler::new();
             node.expect_identity().return_const("node".into());
-            let _manager = OutboundManager::new(OutboundManagerOptions {
+            let manager = OutboundManager::new(OutboundManagerOptions {
                 plain_outbounds: vec![Arc::new(node)],
                 proxy_providers: HashMap::from([(
                     "p".to_owned(),
-                    provider.try_into().unwrap(),
+                    provider.try_into()?,
                 )]),
-                cwd: dir.path().to_str().unwrap().to_owned(),
+                cwd: dir.path().to_str().context("tempdir path")?.to_owned(),
                 proxy_health: proxy_health.clone(),
                 ..options()
             })
-            .await
-            .unwrap();
+            .await?;
 
+            // Lazy by default: untouched providers do not probe on load.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(proxy_health.check_round(), 0);
+
+            manager
+                .get_proxy_provider("p")
+                .context("missing provider p")?
+                .touch()
+                .await;
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(proxy_health.check_round() > 0, enable);
+            proxy_health.stop();
         }
+        Ok(())
     }
 }

@@ -5,7 +5,7 @@ use std::{
 
 use portable_atomic::AtomicU64;
 
-use tokio::time::Instant;
+use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -54,6 +54,8 @@ pub struct HealthCheck {
     proxy_health: ProxyHealth,
     inner: Arc<tokio::sync::RwLock<HealCheckInner>>,
     last_touch: Arc<LastTouch>,
+    /// Keeps a touch that comes before the health check waits for it.
+    wake: Arc<Notify>,
     /// Stops the background ticker. Cancelled when the `HealthCheck` is
     /// dropped, or when the [`ProxyHealth`] is stopped (config reload).
     cancel: CancellationToken,
@@ -94,6 +96,7 @@ impl HealthCheck {
             proxy_health,
             inner: Arc::new(tokio::sync::RwLock::new(HealCheckInner { proxies })),
             last_touch: Arc::new(LastTouch::new()),
+            wake: Arc::new(Notify::new()),
         }
     }
 
@@ -112,34 +115,34 @@ impl HealthCheck {
         let lazy = self.lazy;
         let inner = self.inner.clone();
         let last_touch = self.last_touch.clone();
+        let wake = self.wake.clone();
         let proxy_health = self.proxy_health.clone();
         let url = self.url.clone();
         let cancel = self.cancel.clone();
         tokio::spawn(async move {
             let run = async {
-                // Initial check, regardless of `lazy`.
-                let proxies = inner.read().await.proxies.clone();
-                proxy_health.check(&proxies, &url, None, false).await;
-
-                let mut ticker = tokio::time::interval(interval);
-                ticker.tick().await; // First tick completes immediately.
                 loop {
-                    ticker.tick().await;
-                    debug!("healthcheck ticking: {}, lazy: {}", url, lazy);
-                    if should_check(lazy, last_touch.get(), Instant::now(), interval)
-                    {
-                        let proxies = inner.read().await.proxies.clone();
-                        // Other groups testing the same proxies reuse results.
-                        proxy_health
-                            .check_with_max_age(
-                                &proxies,
-                                &url,
-                                None,
-                                false,
-                                interval / 2,
-                            )
-                            .await;
+                    while !should_check(
+                        lazy,
+                        last_touch.get(),
+                        Instant::now(),
+                        interval,
+                    ) {
+                        wake.notified().await;
                     }
+                    debug!("healthcheck running: {}, lazy: {}", url, lazy);
+                    let proxies = inner.read().await.proxies.clone();
+                    // Other groups testing the same proxies reuse results.
+                    proxy_health
+                        .check_with_max_age(
+                            &proxies,
+                            &url,
+                            None,
+                            false,
+                            interval / 2,
+                        )
+                        .await;
+                    tokio::time::sleep(interval).await;
                 }
             };
             tokio::select! {
@@ -149,9 +152,23 @@ impl HealthCheck {
         });
     }
 
-    /// Mark the provider as in use, so a lazy health check keeps running.
+    /// Mark the provider as in use, so a lazy health check starts or resumes.
     pub async fn touch(&self) {
         self.last_touch.touch();
+        if self.lazy {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Whether an automatic post-update check should run now.
+    pub fn should_check_now(&self) -> bool {
+        self.auto()
+            && should_check(
+                self.lazy,
+                self.last_touch.get(),
+                Instant::now(),
+                Duration::from_secs(self.interval),
+            )
     }
 
     /// Run a health check pass.
@@ -261,5 +278,78 @@ mod tests {
         assert!(!hc.cancel_token().is_cancelled());
         hc.proxy_health.stop();
         assert!(hc.cancel_token().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn lazy_healthcheck_waits_for_touch_then_checks_immediately()
+    -> anyhow::Result<()> {
+        let health = ProxyHealth::for_test(Arc::new(NoopResolver));
+        let hc = HealthCheck::new(
+            vec![],
+            "http://example.com".into(),
+            INTERVAL.as_secs(),
+            true,
+            health.clone(),
+        );
+        assert!(!hc.should_check_now());
+        hc.kick_off().await;
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(health.check_round(), 0);
+
+        hc.touch().await;
+        assert!(hc.should_check_now());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while health.check_round() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        health.stop();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_healthcheck_wakes_immediately_after_idle_period()
+    -> anyhow::Result<()> {
+        let health = ProxyHealth::for_test(Arc::new(NoopResolver));
+        let hc = HealthCheck::new(
+            vec![],
+            "http://example.com".into(),
+            INTERVAL.as_secs(),
+            true,
+            health.clone(),
+        );
+        hc.kick_off().await;
+        hc.touch().await;
+        for _ in 0..1000 {
+            if health.check_round() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(health.check_round(), 1);
+
+        // Advance well past one interval with no touches so it enters idle.
+        tokio::time::advance(INTERVAL * 2).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(health.check_round(), 1);
+        assert!(!hc.should_check_now());
+
+        // Touching again after idle wakes it right away at the same Instant.
+        hc.touch().await;
+        for _ in 0..1000 {
+            if health.check_round() >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(health.check_round(), 2);
+        health.stop();
+        Ok(())
     }
 }
