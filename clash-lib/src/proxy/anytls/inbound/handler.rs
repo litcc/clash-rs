@@ -190,8 +190,12 @@ async fn handle_stream(
     dispatcher: Arc<Dispatcher>,
     revoked: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    let mut revoked = std::pin::pin!(revoked);
     let request = read_request(&mut stream, &sess);
-    let (destination, udp) = timeout(HANDSHAKE_TIMEOUT, request).await??;
+    let (destination, udp) = tokio::select! {
+        request = timeout(HANDSHAKE_TIMEOUT, request) => request??,
+        () = &mut revoked => return Ok(()),
+    };
     sess.destination = destination;
     if udp.is_some() {
         sess.network = Network::Udp;

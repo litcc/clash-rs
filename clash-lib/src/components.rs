@@ -760,15 +760,32 @@ rules: ['MATCH,Proxy']",
                 .into(),
             ..Default::default()
         };
-        let mut anytls = crate::proxy::anytls::Handler::try_from(config)?
+        let handler = crate::proxy::anytls::Handler::try_from(config)?;
+        let mut anytls = handler
             .connect_stream(&session, old.dns_resolver.clone())
             .await?
             .io;
         ping(&mut anytls).await?;
+        // The inbound waits for the rest of this UDP over TCP request.
+        let session = crate::session::Session {
+            destination: ("sp.v2.udp-over-tcp.arpa".to_owned(), 0).try_into()?,
+            ..Default::default()
+        };
+        let mut pending = handler
+            .connect_stream(&session, old.dns_resolver.clone())
+            .await?
+            .io;
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
         let new = create(Some(&old)).await?;
-        replace_and_wait_for_drop(&new, old).await?;
+        // Sooner than the handshake timeout of the pending request.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            replace_and_wait_for_drop(&new, old),
+        )
+        .await??;
 
+        assert_eq!(pending.read(&mut buf).await?, 0);
         assert_eq!(udp_control.read(&mut buf).await?, 0);
         ping(&mut http).await?;
         ping(&mut socks).await?;
