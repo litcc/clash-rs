@@ -9,7 +9,10 @@ use std::{
 use tokio::sync::mpsc;
 
 use crate::{
-    UdpSocket, debug::trace_ip_packet, packet::IpPacket, tcp_listener::TcpListener,
+    UdpSocket,
+    debug::trace_ip_packet,
+    packet::IpPacket,
+    tcp_listener::{DEFAULT_TCP_BUFFER_SIZE, TcpListener},
 };
 
 /// Thin `Stream` wrapper around a bounded `mpsc::Receiver`.
@@ -70,6 +73,24 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct NetStackOptions {
+    /// Bound on queued outbound TCP packets.
+    pub tcp_tx_capacity: usize,
+    /// Logical capacity of each TCP buffer in bytes, clamped to the range
+    /// from 16 KiB to the platform default (64 KiB on iOS, 256 KiB elsewhere).
+    pub tcp_buffer_size: usize,
+}
+
+impl Default for NetStackOptions {
+    fn default() -> Self {
+        Self {
+            tcp_tx_capacity: 4096,
+            tcp_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
+        }
+    }
+}
+
 impl NetStack {
     /// Returns the NetStack instance, a TcpListener and a UdpSocket
     pub fn new() -> (
@@ -77,21 +98,18 @@ impl NetStack {
         crate::tcp_listener::TcpListener,
         crate::udp_socket::UdpSocket,
     ) {
-        Self::with_tcp_tx_capacity(4096)
+        Self::with_options(NetStackOptions::default())
     }
 
-    /// Like [`NetStack::new`] with a custom bound on queued outbound TCP
-    /// packets. Exposed for tests that exercise TUN-side backpressure.
-    #[doc(hidden)]
-    pub fn with_tcp_tx_capacity(
-        tcp_tx_capacity: usize,
+    pub fn with_options(
+        options: NetStackOptions,
     ) -> (
         Self,
         crate::tcp_listener::TcpListener,
         crate::udp_socket::UdpSocket,
     ) {
         let (tcp_packet_sender, tcp_packet_receiver) =
-            mpsc::channel::<Packet>(tcp_tx_capacity);
+            mpsc::channel::<Packet>(options.tcp_tx_capacity);
         // UDP uses a separate bounded channel.  UDP is inherently lossy so
         // drop-on-full (via try_send) is correct; the bound prevents unbounded
         // memory growth if a remote floods responses faster than the consumer
@@ -106,7 +124,11 @@ impl NetStack {
         let udp_socket = UdpSocket::new(udp_outbound_stack, udp_packet_sender);
         let (tcp_inbound_app, tcp_outbound_stack) =
             mpsc::unbounded_channel::<Packet>();
-        let tcp_listener = TcpListener::new(tcp_outbound_stack, tcp_packet_sender);
+        let tcp_listener = TcpListener::new(
+            tcp_outbound_stack,
+            tcp_packet_sender,
+            options.tcp_buffer_size,
+        );
 
         let stack = NetStack {
             udp_inbound: udp_inbound_app,

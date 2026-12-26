@@ -27,6 +27,7 @@ impl From<TunConfig> for TunOptions {
             gateway: cfg.gateway,
             gateway_v6: cfg.gateway_v6,
             mtu: cfg.mtu,
+            tcp_buffer_size: cfg.tcp_buffer_size,
             #[cfg(target_os = "linux")]
             so_mark: cfg.so_mark.map(u32::from),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -92,6 +92,7 @@ pub fn convert(
                 gateway,
                 gateway_v6,
                 mtu: t.mtu,
+                tcp_buffer_size: None,
                 so_mark,
                 route_table: t.route_table,
                 auto_detect_interface: t.auto_detect_interface,
@@ -261,6 +262,22 @@ mod tests {
             assert!(!hijack.matches("192.0.2.1:53".parse().unwrap(), network));
             assert!(!hijack.matches("192.0.2.53:54".parse().unwrap(), network));
         }
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn tcp_buffer_size_reaches_the_tun_options() -> anyhow::Result<()> {
+        for (yaml, expected) in [
+            ("{tun-tcp-buffer-size: 65536}", Some(65536)),
+            // Only for copying between connections.
+            ("{tcp-buffer-size: 65536}", None),
+        ] {
+            let config = Config::Str(format!("tun: {{}}\nexperimental: {yaml}"))
+                .try_parse_strict()?;
+            let options: oxi_tun::TunOptions = config.tun.into();
+            assert_eq!(options.tcp_buffer_size, expected);
+        }
+        Ok(())
     }
 
     #[test]

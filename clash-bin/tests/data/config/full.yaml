@@ -114,6 +114,8 @@ hosts:
 # ── Experimental ──────────────────────────────────────────────────────────────
 experimental:
   tcp-buffer-size: 65536    # Buffer size for bidirectional TCP copy (bytes)
+  # TUN TCP buffer capacity in bytes. Defaults to 64 KiB on iOS, 256 KiB elsewhere.
+  # tun-tcp-buffer-size: 32768  # Smaller buffers can save memory but may reduce throughput.
 
 # ── DNS ───────────────────────────────────────────────────────────────────────
 dns:

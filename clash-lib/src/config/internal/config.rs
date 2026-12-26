@@ -337,6 +337,8 @@ pub struct TunConfig {
     pub gateway: Ipv4Net,
     pub gateway_v6: Option<Ipv6Net>,
     pub mtu: Option<u16>,
+    /// `experimental.tun-tcp-buffer-size`
+    pub tcp_buffer_size: Option<usize>,
     pub so_mark: Option<SocketMark>,
     pub route_table: u32,
     pub auto_detect_interface: Option<bool>,

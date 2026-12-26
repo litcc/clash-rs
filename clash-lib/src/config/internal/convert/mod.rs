@@ -96,7 +96,9 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
     if let Some(tun) = &mut c.tun {
         set_fake_ip_gateway(tun, &dns)?;
     }
-    let tun = tun::convert(c.tun.take(), c.ipv6, &dns)?;
+    let mut tun = tun::convert(c.tun.take(), c.ipv6, &dns)?;
+    tun.tcp_buffer_size =
+        c.experimental.as_ref().and_then(|e| e.tun_tcp_buffer_size);
     dns.reserve_tun_addresses(&tun)?;
     config::Config {
         general: general::convert(&c)?,

@@ -10,6 +10,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
+use watfaq_netstack::NetStackOptions;
 
 #[cfg(unix)]
 use crate::device::ExternalDevice;
@@ -93,8 +94,13 @@ impl<H: TunHost> Tun<H> {
         &self,
         #[cfg(unix)] previous_fd: Option<&ExternalDevice>,
     ) -> Result<(), Error> {
+        let mut stack_options = NetStackOptions::default();
+        if let Some(size) = self.cfg.tcp_buffer_size {
+            stack_options.tcp_buffer_size = size;
+        }
         self.start_driver(System {
             host: self.host.clone(),
+            stack_options,
             #[cfg(unix)]
             retained_fd: self.retained_fd.clone(),
             #[cfg(unix)]
@@ -215,6 +221,7 @@ trait Driver: PolicyDriver + Send + 'static {
 
 struct System<H> {
     host: H,
+    stack_options: NetStackOptions,
     #[cfg(unix)]
     retained_fd: Arc<std::sync::OnceLock<ExternalDevice>>,
     #[cfg(unix)]
@@ -272,6 +279,7 @@ impl<H: TunHost> Driver for System<H> {
             self.host.clone(),
             self.host.network_changes(),
             cancel,
+            self.stack_options,
         )
     }
 

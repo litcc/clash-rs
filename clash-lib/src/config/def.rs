@@ -979,9 +979,14 @@ pub struct EdnsClientSubnet {
 pub struct Experimental {
     /// buffer size for tcp stream bidirectional copy
     pub tcp_buffer_size: Option<usize>,
-    /// buffer size for AnyTLS duplex pipe (default 16384 = 16KB)
+    /// Logical capacity of each TUN TCP buffer in bytes. Defaults to 64 KiB
+    /// on iOS and 256 KiB elsewhere. Values are clamped to the range from
+    /// 16 KiB to the platform default. Smaller buffers can save memory
+    /// but may reduce throughput.
+    pub tun_tcp_buffer_size: Option<usize>,
+    /// buffer size for AnyTLS duplex pipe (default 262144 = 256KB)
     pub anytls_duplex_buffer_size: Option<usize>,
-    /// buffer size for AnyTLS relay read buffer (default 4096 = 4KB)
+    /// buffer size for AnyTLS relay read buffer (default 32768 = 32KB)
     pub anytls_relay_buffer_size: Option<usize>,
     /// max entries in the closed-flows ring buffer (default 50, lower saves
     /// RAM)

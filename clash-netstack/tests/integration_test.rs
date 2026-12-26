@@ -1,5 +1,5 @@
 use futures::{Sink, SinkExt, StreamExt};
-use watfaq_netstack::{NetStack, Packet};
+use watfaq_netstack::{NetStack, NetStackOptions, Packet};
 
 mod common;
 mod mock_tun;
@@ -475,6 +475,44 @@ async fn test_sink_close_flushes_pending_packet() {
     assert!(stream.is_some());
 }
 
+/// The configured size, within its limits, is what a stream can buffer.
+#[tokio::test]
+async fn test_tcp_buffer_size() -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    init();
+    let default = if cfg!(target_os = "ios") {
+        64 * 1024
+    } else {
+        256 * 1024
+    };
+
+    for (tcp_buffer_size, expected) in [
+        (None, default),
+        (Some(0), 16 * 1024),
+        (Some(32 * 1024), 32 * 1024),
+        (Some(usize::MAX), default),
+    ] {
+        let (stack, mut tcp_listener, _udp_socket) = match tcp_buffer_size {
+            None => NetStack::new(),
+            Some(tcp_buffer_size) => NetStack::with_options(NetStackOptions {
+                tcp_buffer_size,
+                ..Default::default()
+            }),
+        };
+        let (mut stack_sink, _stack_stream) = stack.split();
+        stack_sink.send(Packet::new(build_tcp_syn_packet())).await?;
+        let mut stream = tcp_listener
+            .next()
+            .await
+            .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        // The ring buffer keeps one byte free.
+        let written = stream.write(&vec![0; 2 * default]).await?;
+        assert_eq!(written, expected - 1);
+    }
+    Ok(())
+}
+
 /// A stray segment with no socket at all is answered with RST right away
 /// rather than left queued until the next SYN or ICMP packet.
 #[tokio::test]
@@ -773,7 +811,10 @@ async fn test_syn_survives_full_tx_channel() {
     init();
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
-    let (stack, mut tcp_listener, _udp) = NetStack::with_tcp_tx_capacity(1);
+    let (stack, mut tcp_listener, _udp) = NetStack::with_options(NetStackOptions {
+        tcp_tx_capacity: 1,
+        ..Default::default()
+    });
     let (mut stack_sink, mut stack_stream) = stack.split();
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
@@ -825,7 +866,10 @@ async fn test_icmp_reply_after_full_tx_channel_drains() {
     init();
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
-    let (stack, _tcp_listener, _udp) = NetStack::with_tcp_tx_capacity(1);
+    let (stack, _tcp_listener, _udp) = NetStack::with_options(NetStackOptions {
+        tcp_tx_capacity: 1,
+        ..Default::default()
+    });
     let (mut stack_sink, mut stack_stream) = stack.split();
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
@@ -917,7 +961,10 @@ async fn queued_syns_with_reversed_slots() -> (
     init();
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
-    let (stack, mut tcp_listener, _udp) = NetStack::with_tcp_tx_capacity(1);
+    let (stack, mut tcp_listener, _udp) = NetStack::with_options(NetStackOptions {
+        tcp_tx_capacity: 1,
+        ..Default::default()
+    });
     let (mut stack_sink, stack_stream) = stack.split();
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
@@ -1131,7 +1178,10 @@ async fn test_rejected_syn_listener_does_not_take_other_connection() {
     init();
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
-    let (stack, mut tcp_listener, _udp) = NetStack::with_tcp_tx_capacity(1);
+    let (stack, mut tcp_listener, _udp) = NetStack::with_options(NetStackOptions {
+        tcp_tx_capacity: 1,
+        ..Default::default()
+    });
     let (mut stack_sink, mut stack_stream) = stack.split();
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
@@ -1203,7 +1253,11 @@ fn test_full_tx_channel_does_not_spin() {
         .unwrap();
     let (busy, resumed) = rt.block_on(async {
         let (mut mock_tun, tun_in, _) = MockTun::new();
-        let (stack, mut tcp_listener, _udp) = NetStack::with_tcp_tx_capacity(1);
+        let (stack, mut tcp_listener, _udp) =
+            NetStack::with_options(NetStackOptions {
+                tcp_tx_capacity: 1,
+                ..Default::default()
+            });
         let (mut stack_sink, mut stack_stream) = stack.split();
         tokio::spawn(async move {
             while let Some(pkt) = mock_tun.next().await {

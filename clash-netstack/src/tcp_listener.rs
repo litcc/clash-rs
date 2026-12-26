@@ -19,11 +19,12 @@ use tokio::sync::mpsc;
 
 // Each local TCP flow has two smoltcp buffers and two application rings.
 // Keep the extension's budget bounded without shrinking the desktop window.
-const TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") {
+pub(crate) const DEFAULT_TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") {
     64 * 1024
 } else {
     256 * 1024
 };
+const MIN_TCP_BUFFER_SIZE: usize = 16 * 1024;
 /// How long a new socket may wait in Listen for its SYN to be processed.
 const LISTEN_GRACE: Duration = Duration::from_secs(10);
 /// How often the stack still polls while waiting for room in a full
@@ -43,10 +44,10 @@ fn closed(what: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, what)
 }
 
-fn new_tcp_socket() -> tcp::Socket<'static> {
+fn new_tcp_socket(buffer_size: usize) -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]),
-        tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]),
+        tcp::SocketBuffer::new(vec![0u8; buffer_size]),
+        tcp::SocketBuffer::new(vec![0u8; buffer_size]),
     );
     socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(28)));
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(
@@ -81,13 +82,13 @@ pub(crate) struct TcpStreamHandle {
 }
 
 impl TcpStreamHandle {
-    pub fn new(peer: SocketAddr, dst: SocketAddr) -> Self {
+    pub fn new(peer: SocketAddr, dst: SocketAddr, buffer_size: usize) -> Self {
         Self {
             peer,
             dst,
-            recv_buffer: LockFreeRingBuffer::new(TCP_BUFFER_SIZE),
+            recv_buffer: LockFreeRingBuffer::new(buffer_size),
             recv_waker: AtomicWaker::new(),
-            send_buffer: LockFreeRingBuffer::new(TCP_BUFFER_SIZE),
+            send_buffer: LockFreeRingBuffer::new(buffer_size),
             send_waker: AtomicWaker::new(),
             close: TcpCloseState::new(),
         }
@@ -117,7 +118,10 @@ impl TcpListener {
     pub fn new(
         inbound: mpsc::UnboundedReceiver<Packet>,
         outbound: mpsc::Sender<Packet>,
+        buffer_size: usize,
     ) -> Self {
+        let buffer_size =
+            buffer_size.clamp(MIN_TCP_BUFFER_SIZE, DEFAULT_TCP_BUFFER_SIZE);
         let (new_socket_tx, new_socket_rx) = mpsc::unbounded_channel();
         let kick = Arc::new(StackKick::default());
 
@@ -159,8 +163,8 @@ impl TcpListener {
         let task_handle = tokio::spawn(async move {
             let rv = tokio::select! {
                 biased;
-                rv = Self::poll_packets(inbound, device.create_injector(), new_socket_tx, kick.clone(), socket_stream_emitter) => rv,
-                rv = Self::poll_sockets(&mut iface, &mut device, new_socket_rx, &kick) => rv,
+                rv = Self::poll_packets(inbound, device.create_injector(), new_socket_tx, kick.clone(), socket_stream_emitter, buffer_size) => rv,
+                rv = Self::poll_sockets(&mut iface, &mut device, new_socket_rx, &kick, buffer_size) => rv,
             };
             if let Err(e) = rv {
                 error!("Error in TCP listener: {e}");
@@ -179,6 +183,7 @@ impl TcpListener {
         new_socket_tx: mpsc::UnboundedSender<NewSocket>,
         kick: Arc<StackKick>,
         tcp_stream_emitter: mpsc::UnboundedSender<TcpStream>,
+        buffer_size: usize,
     ) -> std::io::Result<()> {
         let mut packet_buf = Vec::with_capacity(32);
         let mut syn_tracker: HashMap<(SocketAddr, SocketAddr), std::time::Instant> =
@@ -257,7 +262,7 @@ impl TcpListener {
                         continue;
                     }
 
-                    let mut socket = new_tcp_socket();
+                    let mut socket = new_tcp_socket(buffer_size);
                     if let Err(err) = socket.listen(dst_addr) {
                         error!("listen error: {err:?}");
                         continue;
@@ -269,7 +274,11 @@ impl TcpListener {
 
                     trace!("created TCP connection for {src_addr} <-> {dst_addr}");
 
-                    let handle = Arc::new(TcpStreamHandle::new(src_addr, dst_addr));
+                    let handle = Arc::new(TcpStreamHandle::new(
+                        src_addr,
+                        dst_addr,
+                        buffer_size,
+                    ));
 
                     tcp_stream_emitter
                         .send(TcpStream {
@@ -314,6 +323,7 @@ impl TcpListener {
         device: &mut NetstackDevice,
         mut new_socket_rx: mpsc::UnboundedReceiver<NewSocket>,
         kick: &StackKick,
+        buffer_size: usize,
     ) -> std::io::Result<()> {
         // Create a socket set for TCP sockets
         let mut sockets = smoltcp::iface::SocketSet::new(vec![]);
@@ -471,7 +481,7 @@ impl TcpListener {
                             aborted.insert(*h, std::time::Instant::now());
                             added_at.remove(h);
                             let stream = socket_maps.remove(h).expect("present");
-                            let mut relisten = new_tcp_socket();
+                            let mut relisten = new_tcp_socket(buffer_size);
                             match relisten.listen(stream.dst) {
                                 Ok(()) => {
                                     let nh = sockets.add(relisten);

@@ -197,6 +197,7 @@ mod tests {
                 handle: Arc::new(TcpStreamHandle::new(
                     "127.0.0.1:12345".parse().unwrap(),
                     "127.0.0.1:80".parse().unwrap(),
+                    crate::tcp_listener::DEFAULT_TCP_BUFFER_SIZE,
                 )),
                 stack_kick: kick.clone(),
             },

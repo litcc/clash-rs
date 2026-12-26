@@ -30,6 +30,8 @@ pub struct TunOptions {
     pub gateway: Ipv4Net,
     pub gateway_v6: Option<Ipv6Net>,
     pub mtu: Option<u16>,
+    /// See `NetStackOptions::tcp_buffer_size`.
+    pub tcp_buffer_size: Option<usize>,
     #[cfg(target_os = "linux")]
     pub so_mark: Option<u32>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -289,6 +289,7 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
         Host(handlers, rebind.clone()),
         rebind.clone(),
         stop.clone(),
+        Default::default(),
     ));
 
     for generation in 0..3 {
@@ -366,6 +367,7 @@ async fn admission_and_delayed_notifications_use_the_adopted_binding()
         Host(handlers, Rebind::default()),
         changes,
         stop.clone(),
+        Default::default(),
     );
     let exercise = async {
         let old = generations.recv().await.context("missing first handler")?;
@@ -416,6 +418,7 @@ async fn pending_network_open_does_not_block_forwarding_or_stop()
         Host(handlers, Rebind::default()),
         DelayedOpen(open_started.clone()),
         stop.clone(),
+        Default::default(),
     ));
 
     open_started.notified().await;
@@ -446,6 +449,7 @@ async fn unexpected_watcher_exit_still_fails_forwarding() -> anyhow::Result<()> 
             Host(handlers, Rebind::default()),
             changes,
             CancellationToken::new(),
+            Default::default(),
         ),
     )
     .await?;
@@ -472,6 +476,7 @@ async fn forwarding_panic_joins_pending_watcher() -> anyhow::Result<()> {
         Panicking(started.clone()),
         DelayedOpen(started.clone()),
         CancellationToken::new(),
+        Default::default(),
     ));
     let result = tokio::time::timeout(Duration::from_secs(2), task).await?;
     assert!(matches!(result, Err(e) if e.is_panic()));
@@ -497,6 +502,7 @@ async fn stop_interrupts_pending_handler_creation() -> anyhow::Result<()> {
         Waiting(dropped.clone()),
         Rebind::default(),
         stop.clone(),
+        Default::default(),
     ));
     assert!(futures::poll!(&mut runner).is_pending());
     stop.cancel();

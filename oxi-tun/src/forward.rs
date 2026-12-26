@@ -16,7 +16,9 @@ use tun_rs::{
     AsyncDevice,
     async_framed::{BytesCodec, DeviceFramed},
 };
-use watfaq_netstack::{NetStack, Packet, TcpListener, TcpStream, UdpSocket};
+use watfaq_netstack::{
+    NetStack, NetStackOptions, Packet, TcpListener, TcpStream, UdpSocket,
+};
 
 use crate::{Error, NetworkBindings, network_watch::NetworkWatch};
 
@@ -61,12 +63,14 @@ pub(crate) async fn run(
     host: impl HandlerFactory,
     network: impl NetworkBindings,
     cancellation_token: CancellationToken,
+    stack_options: NetStackOptions,
 ) -> Result<(), Error> {
     forward(
         || DeviceFramed::new(device.clone(), BytesCodec::new()),
         host,
         network,
         cancellation_token,
+        stack_options,
     )
     .await
 }
@@ -76,12 +80,21 @@ async fn forward<D>(
     host: impl HandlerFactory,
     network: impl NetworkBindings,
     cancellation_token: CancellationToken,
+    stack_options: NetStackOptions,
 ) -> Result<(), Error>
 where
     D: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
 {
     NetworkWatch::new(network)
-        .run(|changes| forward_generations(frame, host, changes, cancellation_token))
+        .run(|changes| {
+            forward_generations(
+                frame,
+                host,
+                changes,
+                cancellation_token,
+                stack_options,
+            )
+        })
         .await
 }
 
@@ -90,6 +103,7 @@ async fn forward_generations<D>(
     host: impl HandlerFactory,
     mut network_rx: mpsc::Receiver<()>,
     cancellation_token: CancellationToken,
+    stack_options: NetStackOptions,
 ) -> Result<(), Error>
 where
     D: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
@@ -105,7 +119,8 @@ where
         };
         let generation = CancellationToken::new();
         let _close_streams = generation.clone().drop_guard();
-        let (stack, tcp_listener, udp_socket) = NetStack::new();
+        let (stack, tcp_listener, udp_socket) =
+            NetStack::with_options(stack_options);
         let (tun_sink, tun_stream) = frame().split();
         let (stack_sink, stack_stream) = stack.split();
 
