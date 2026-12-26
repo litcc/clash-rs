@@ -142,6 +142,7 @@ pub struct ProxyConnector {
     /// are the servers of its proxies.
     destination: SocksAddr,
     attempted_proxies: crate::session::AttemptedProxies,
+    ephemeral: bool,
 }
 
 impl ProxyConnector {
@@ -155,6 +156,7 @@ impl ProxyConnector {
             connector,
             destination: relayed.destination.clone(),
             attempted_proxies: relayed.attempted_proxies.clone(),
+            ephemeral: relayed.ephemeral,
         }
     }
 
@@ -194,6 +196,7 @@ impl RemoteConnector for ProxyConnector {
         let resolver = self.resolver(resolver, &destination);
         let sess = Session {
             attempted_proxies: self.attempted_proxies.clone(),
+            ephemeral: self.ephemeral,
             ..hop_session(Network::Tcp, destination, iface, so_mark)
         };
         sess.record_proxy_attempt(self.proxy.as_ref());

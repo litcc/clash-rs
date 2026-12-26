@@ -805,6 +805,7 @@ impl ProxyHealth {
                 destination: (host.to_owned(), port).try_into()?,
                 iface: self.default_interface.read().await.clone(),
                 so_mark: self.fw_mark,
+                ephemeral: true,
                 ..Default::default()
             };
 

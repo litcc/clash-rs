@@ -161,6 +161,11 @@ impl Handler {
         destination: &SocksAddr,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
+        if sess.ephemeral {
+            return self
+                .open_with_connector(sess, destination, resolver, &DirectConnector)
+                .await;
+        }
         let route = Route::from(sess);
         let put_back = || {
             let (pool, route) = (self.pool.clone(), route.clone());
@@ -181,8 +186,9 @@ impl Handler {
         Ok(Connected::via(stream, self, chain))
     }
 
-    /// Opens a stream to `destination` on a session of its own, because the
-    /// proxy behind `connector` may change between requests.
+    /// Opens a stream to `destination` on a session of its own — used behind
+    /// chained connectors (whose target proxy may change) and for ephemeral
+    /// one-shot probes that should not park idle sessions in the pool.
     async fn open_with_connector(
         &self,
         sess: &Session,
@@ -721,6 +727,37 @@ mod tests {
         }
         assert_eq!(handler.pool.len(), 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn ephemeral_sessions_are_not_pooled() {
+        let (addr, mut opened) = echo_server(2).await.unwrap();
+        let handler = handler_for(addr);
+
+        // Seed one normal idle session in the pool; ephemeral probes must
+        // neither borrow it nor add new idle sessions.
+        let mut warm = open(&handler).await.unwrap();
+        echo(&mut warm).await.unwrap();
+        drop(warm);
+        assert_eq!(opened.recv().await, Some((0, 1)));
+        idle_sessions(&handler, 1).await.unwrap();
+
+        let sess = Session {
+            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap(),
+            ephemeral: true,
+            ..Default::default()
+        };
+        for connection in 1..=2 {
+            let resolver =
+                Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
+            let mut stream =
+                handler.connect_stream(&sess, resolver).await.unwrap().io;
+            echo(&mut stream).await.unwrap();
+            drop(stream);
+            assert_eq!(opened.recv().await, Some((connection, 1)));
+            assert_eq!(opened.recv().await, Some((connection, 0)));
+        }
+        assert_eq!(handler.pool.len(), 1);
     }
 
     // ---- datagram framing tests ----

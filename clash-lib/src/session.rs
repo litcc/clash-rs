@@ -508,6 +508,10 @@ pub struct Session {
     /// The quality statistics run current when the dial started.
     #[serde(skip)]
     pub(crate) quality_run: u64,
+    /// One-shot probes (such as URL tests) skip outbound session pools so they
+    /// do not leave idle upstream connections open after the probe finishes.
+    #[serde(skip)]
+    pub(crate) ephemeral: bool,
 }
 
 pub(crate) type AttemptedProxies =
@@ -947,6 +951,7 @@ impl Default for Session {
             connect_diagnostics: ConnectDiagnostics::default(),
             attempted_proxies: Default::default(),
             quality_run: 0,
+            ephemeral: false,
         }
     }
 }
