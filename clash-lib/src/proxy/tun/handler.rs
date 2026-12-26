@@ -176,33 +176,19 @@ mod tests {
         )
     }
 
-    fn syn(port: u16) -> Packet {
-        use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
-        let mut wire = vec![0; 40];
-        let mut ip = Ipv4Packet::new_unchecked(&mut wire[..]);
-        ip.set_version(4);
-        ip.set_header_len(20);
-        ip.set_total_len(40);
-        ip.set_hop_limit(64);
-        ip.set_next_header(IpProtocol::Tcp);
-        ip.set_src_addr([192, 0, 2, 1].into());
-        ip.set_dst_addr([192, 0, 2, 53].into());
-        ip.fill_checksum();
-        let (src, dst) = (ip.src_addr().into(), ip.dst_addr().into());
-        let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
-        tcp.set_header_len(20);
-        tcp.set_src_port(40000);
-        tcp.set_dst_port(port);
-        tcp.set_syn(true);
-        tcp.set_window_len(1024);
-        tcp.fill_checksum(&src, &dst);
-        Packet::new(wire)
+    fn syn(port: u16) -> anyhow::Result<Packet> {
+        let mut wire = Vec::new();
+        etherparse::PacketBuilder::ipv4([192, 0, 2, 1], [192, 0, 2, 53], 64)
+            .tcp(40000, port, 1, 1024)
+            .syn()
+            .write(&mut wire, &[])?;
+        Ok(Packet::new(wire))
     }
 
     async fn stream(port: u16) -> anyhow::Result<TcpStream> {
         let (stack, mut listener, _udp) = NetStack::new();
         let (mut input, _output) = stack.split();
-        input.send(syn(port)).await?;
+        input.send(syn(port)?).await?;
         tokio::time::timeout(Duration::from_secs(3), listener.next())
             .await?
             .context("no TCP stream")
@@ -223,7 +209,7 @@ mod tests {
             .try_acquire_many((dns::MAX_TCP_SESSIONS - 1).try_into()?)?;
         let (stack, mut listener, _udp) = NetStack::new();
         let (mut input, _output) = stack.split();
-        input.send(syn(5353)).await?;
+        input.send(syn(5353)?).await?;
         let dns_stream =
             tokio::time::timeout(Duration::from_secs(3), listener.next())
                 .await?

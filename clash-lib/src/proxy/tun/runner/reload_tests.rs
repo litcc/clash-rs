@@ -119,7 +119,9 @@ mod linux {
     use std::os::fd::IntoRawFd;
 
     fn device(name: &str) -> anyhow::Result<(InternalConfig, u32)> {
-        let tun = oxi_tun::DeviceBuilder::new().name(name).build_sync()?;
+        let tun = oxi_tun::test_support::DeviceBuilder::new()
+            .name(name)
+            .build_sync()?;
         let index = tun.if_index()?;
         let mut config = profile(true)?;
         config.tun.device_id = format!("fd://{}", tun.into_raw_fd());

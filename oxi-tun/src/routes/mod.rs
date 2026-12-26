@@ -217,7 +217,7 @@ impl Drop for AutoRoute {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub fn maybe_add_routes(cfg: &TunOptions, tun_name: &str) -> std::io::Result<()> {
     if AutoRoute::enabled(cfg) {
         add_routes(cfg, &tun_interface(tun_name)?)?;

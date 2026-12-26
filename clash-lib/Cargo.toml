@@ -24,10 +24,7 @@ tproxy = [
     "dep:etherparse",
     "dep:nix",
 ]
-tun = [
-    "dep:oxi-tun",
-    "dep:smoltcp",
-]
+tun = ["dep:oxi-tun"]
 redir = []
 zero_copy = []
 bench = ["dep:criterion"]
@@ -132,9 +129,9 @@ rust-embed = { version = "8", optional = true }
 
 # TUN
 oxi-tun = { path = "../oxi-tun", optional = true }
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
 
 # WireGuard
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
 boringtun = { version = "0.1.0", git = "https://github.com/oxi-proxy/boring-noise.git", rev = "9ddf1b5", package = "boring-noise", optional = true, default-features = false, features = ["aws-lc-rs"] }
 
 serde = { version = "1", features = ["derive"] }
@@ -233,6 +230,8 @@ radix_trie = "0.3"
 aho-corasick = "1.1"
 
 [dev-dependencies]
+etherparse = "0.21"
+oxi-tun = { path = "../oxi-tun", features = ["test-support"] }
 anyhow = "1"
 mockall = "0.15.0"
 tokio-test = "0.4.5"

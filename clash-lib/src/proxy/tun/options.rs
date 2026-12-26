@@ -74,7 +74,7 @@ impl From<TunConfig> for TunOptions {
 
 #[cfg(all(windows, test))]
 mod windows_dns {
-    use oxi_tun::{TunOptions, dns_server_v4};
+    use oxi_tun::{TunOptions, test_support::dns_server_v4};
     use std::net::Ipv4Addr;
 
     #[test]

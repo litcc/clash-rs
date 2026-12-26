@@ -57,6 +57,29 @@ pub trait NetworkBindings: Send + Sync + 'static {
     }
 }
 
+/// Hosts with a fixed binding do not need a platform event source.
+impl NetworkBindings for () {
+    type Source = std::convert::Infallible;
+
+    async fn open(&mut self) -> io::Result<Self::Source> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    async fn affects_outbound(&self, _: u32) -> bool {
+        false
+    }
+
+    async fn refresh(&mut self, _: bool) -> BindingChange {
+        BindingChange::Unchanged
+    }
+}
+
+impl LinkEvents for std::convert::Infallible {
+    async fn next(&mut self) -> io::Result<u32> {
+        match *self {}
+    }
+}
+
 pub(crate) struct NetworkWatch<B: NetworkBindings> {
     bindings: B,
     source: Option<B::Source>,

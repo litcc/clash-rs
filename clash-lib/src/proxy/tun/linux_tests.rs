@@ -1,4 +1,7 @@
-use oxi_tun::{DnsRoutes, TunOptions, maybe_add_routes, maybe_routes_clean_up};
+use oxi_tun::{
+    DnsRoutes, TunOptions,
+    test_support::{maybe_add_routes, maybe_routes_clean_up},
+};
 
 fn ip(args: &[&str]) -> anyhow::Result<String> {
     let output = std::process::Command::new("ip").args(args).output()?;

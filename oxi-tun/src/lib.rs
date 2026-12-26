@@ -19,14 +19,20 @@ pub use options::AdapterDns;
 #[cfg(any(windows, target_os = "linux"))]
 pub use options::DnsRoutes;
 pub use options::TunOptions;
-#[cfg(windows)]
-pub use routes::windows::dns_server_v4;
-#[cfg(target_os = "linux")]
-pub use routes::{maybe_add_routes, maybe_routes_clean_up};
 pub use tun::{Tun, TunHost};
-#[cfg(target_os = "linux")]
-pub use tun_rs::DeviceBuilder;
 pub use watfaq_netstack::{NetStack, Packet, TcpStream, UdpPacket, UdpSocket};
+
+/// Platform fixtures used by the host's configuration and routing tests.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
+    #[cfg(windows)]
+    pub use crate::routes::windows::dns_server_v4;
+    #[cfg(target_os = "linux")]
+    pub use crate::routes::{maybe_add_routes, maybe_routes_clean_up};
+    #[cfg(target_os = "linux")]
+    pub use tun_rs::DeviceBuilder;
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

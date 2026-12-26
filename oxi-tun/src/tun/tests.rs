@@ -11,36 +11,12 @@ use tokio::{sync::mpsc, time::timeout};
 struct Host;
 
 impl TunHost for Host {
-    type Network = Self;
+    type Network = ();
     type Registration = ();
 
     fn register(&self, _: u32) {}
 
-    fn network_changes(&self) -> Self {
-        self.clone()
-    }
-}
-
-impl NetworkBindings for Host {
-    type Source = Self;
-
-    async fn open(&mut self) -> io::Result<Self> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    async fn affects_outbound(&self, _: u32) -> bool {
-        false
-    }
-
-    async fn refresh(&mut self, _: bool) -> crate::BindingChange {
-        crate::BindingChange::Unchanged
-    }
-}
-
-impl crate::LinkEvents for Host {
-    async fn next(&mut self) -> io::Result<u32> {
-        pending().await
-    }
+    fn network_changes(&self) {}
 }
 
 impl HandlerFactory for Host {
