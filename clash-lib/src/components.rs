@@ -845,15 +845,18 @@ rules: ['MATCH,Proxy']",
         crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir()?;
         let http_port = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
+        let socks_port = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
         let mixed_port = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
         let create = async |active| {
             let config = crate::Config::Str(format!(
                 "port: {}
+socks-port: {}
 mixed-port: {}
 proxy-groups:
   - {{name: Proxy, type: select, proxies: [DIRECT]}}
 rules: ['MATCH,Proxy']",
                 http_port.port(),
+                socks_port.port(),
                 mixed_port.port(),
             ))
             .try_parse()?;
@@ -933,9 +936,10 @@ rules: ['MATCH,Proxy']",
         let mut partial_http = TcpStream::connect(http_port).await?;
         partial_http.write_all(b"GET http://example.com/").await?;
 
-        // 3) Silent preconnect sockets (0 bytes sent) on `port:` &
+        // 3) Silent preconnect sockets on `port:`, `socks-port:`, and
         //    `mixed-port:`.
         let mut silent_http = TcpStream::connect(http_port).await?;
+        let mut silent_socks = TcpStream::connect(socks_port).await?;
         let mut silent_mixed = TcpStream::connect(mixed_port).await?;
 
         let new = Arc::new(create(Some(&old)).await?);
@@ -945,7 +949,9 @@ rules: ['MATCH,Proxy']",
         assert_socket_closed(&mut mixed_ka).await?;
         assert_socket_closed(&mut partial_http).await?;
         assert_socket_closed(&mut silent_http).await?;
+        assert_socket_closed(&mut silent_socks).await?;
         assert_socket_closed(&mut silent_mixed).await?;
+        assert!(new.statistics_manager.recent_failures_snapshot().is_empty());
         tokio::time::timeout(Duration::from_secs(3), http_origin_task).await??;
         tokio::time::timeout(Duration::from_secs(3), mixed_origin_task).await??;
 

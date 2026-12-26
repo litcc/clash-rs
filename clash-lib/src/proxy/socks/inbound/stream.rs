@@ -139,7 +139,8 @@ async fn handshake(
 }
 
 /// Records the connection as failed if it ends with an error. `stopped` is
-/// cancelled with the listener and ends UDP associations.
+/// cancelled with the listener and ends pending handshakes and UDP
+/// associations.
 #[instrument(skip(sess, s, dispatcher, authenticator, stopped))]
 pub async fn handle_tcp(
     sess: &mut Session,
@@ -175,10 +176,16 @@ async fn serve(
         .await
         .map_err(|_| io::Error::from(ProxyError::Timeout("SOCKS5 handshake")))?
     };
-    let (cmd, dst) = sess
-        .connect_diagnostics
-        .timed(ConnectStageName::InboundHandshake, handshake)
-        .await?;
+    let (cmd, dst) = tokio::select! {
+        biased;
+        () = stopped.cancelled() => {
+            trace!("listener stopped, closing SOCKS5 handshake");
+            return Ok(());
+        }
+        res = sess
+            .connect_diagnostics
+            .timed(ConnectStageName::InboundHandshake, handshake) => res?,
+    };
 
     match cmd {
         socks_command::CONNECT => {
