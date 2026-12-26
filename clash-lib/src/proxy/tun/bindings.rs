@@ -9,7 +9,7 @@ use std::{
 };
 
 use oxi_tun::{BindingChange, LinkEvents, NetworkBindings};
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
@@ -17,6 +17,9 @@ use crate::app::{
     dns::ThreadSafeDNSResolver,
     net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface, sys},
 };
+
+mod observers;
+use observers::{BindingObservers, NetworkObserver};
 
 impl LinkEvents for sys::EventSource {
     async fn next(&mut self) -> io::Result<u32> {
@@ -29,13 +32,30 @@ impl LinkEvents for sys::EventSource {
     }
 }
 
-pub(crate) trait ResetDns: Clone + Send + Sync + 'static {
-    fn reset_connections(&self) -> impl Future<Output = ()> + Send;
+pub(crate) enum BindingEvent {
+    Rebound(OutboundInterface),
+    Reset(String),
 }
 
-impl ResetDns for ThreadSafeDNSResolver {
-    async fn reset_connections(&self) {
+impl NetworkObserver<BindingEvent> for ThreadSafeDNSResolver {
+    async fn observe(&mut self, _: &BindingEvent) {
         self.as_ref().reset_connections().await;
+    }
+}
+
+#[derive(Clone)]
+struct Diagnostics;
+
+impl NetworkObserver<BindingEvent> for Diagnostics {
+    async fn observe(&mut self, event: &BindingEvent) {
+        match event {
+            BindingEvent::Rebound(iface) => {
+                info!("network changed, outbound interface is now {iface}")
+            }
+            BindingEvent::Reset(name) => {
+                info!("network changed on outbound interface {name}")
+            }
+        }
     }
 }
 
@@ -59,12 +79,12 @@ pub(crate) struct Bindings<R = ThreadSafeDNSResolver> {
     dispatch_iface: SharedOutboundInterface,
     selection: InterfaceSelection,
     pub(super) resolver: R,
-    resets: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    observers: Arc<Mutex<BindingObservers<BindingEvent>>>,
     dispatch_active: Arc<AtomicBool>,
     platform: TaskTracker,
 }
 
-impl<R: ResetDns> Bindings<R> {
+impl<R> Bindings<R> {
     pub(crate) fn new(
         iface: SharedOutboundInterface,
         dispatch_iface: SharedOutboundInterface,
@@ -78,7 +98,7 @@ impl<R: ResetDns> Bindings<R> {
             dispatch_iface,
             selection,
             resolver,
-            resets: Default::default(),
+            observers: Default::default(),
             dispatch_active: Arc::new(AtomicBool::new(dispatch_active)),
             platform: TaskTracker::new(),
         }
@@ -131,7 +151,7 @@ impl<R: ResetDns> Bindings<R> {
     }
 }
 
-impl<R: ResetDns> NetworkBindings for Bindings<R> {
+impl<R: NetworkObserver<BindingEvent> + Sync> NetworkBindings for Bindings<R> {
     type Source = sys::EventSource;
 
     async fn open(&mut self) -> io::Result<Self::Source> {
@@ -174,7 +194,7 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
     }
 }
 
-impl<R: ResetDns> Bindings<R> {
+impl<R: NetworkObserver<BindingEvent>> Bindings<R> {
     async fn apply(&self, next: OutboundInterface, affected: bool) -> BindingChange {
         let rebound = !self
             .iface
@@ -186,26 +206,16 @@ impl<R: ResetDns> Bindings<R> {
             return BindingChange::Unchanged;
         }
 
-        let mut resets = self.resets.lock().await;
-        resets.retain(|reset| !reset.is_finished());
-        if rebound {
-            info!("network changed, outbound interface is now {next}");
-            self.publish_binding(next).await;
+        // No cancellation point may separate publication from its DNS reset.
+        let mut observers = self.observers.lock().await;
+        let (event, change) = if rebound {
+            self.publish_binding(next.clone()).await;
+            (BindingEvent::Rebound(next), BindingChange::Rebound)
         } else {
-            info!("network changed on outbound interface {}", next.name);
-        }
-
-        // Accepted requests can still use this resolver after the host retires.
-        let resolver = self.resolver.clone();
-        resets.push(tokio::spawn(async move {
-            resolver.reset_connections().await;
-        }));
-
-        if rebound {
-            BindingChange::Rebound
-        } else {
-            BindingChange::Reset
-        }
+            (BindingEvent::Reset(next.name.clone()), BindingChange::Reset)
+        };
+        observers.publish(event, &self.resolver, &Diagnostics);
+        change
     }
 }
 
@@ -244,13 +254,17 @@ mod tests {
     #[tokio::test]
     async fn disabled_hijacking_still_resets_the_runtime_resolver()
     -> anyhow::Result<()> {
+        use hickory_proto::{op, rr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir()?;
-        let mut cfg = crate::Config::Str(
-            "dns: {enable: true, nameserver: [192.0.2.53]}\ntun: {enable: true, \
-             dns-hijack: false}"
-                .into(),
-        )
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut cfg = crate::Config::Str(format!(
+            "dns: {{enable: true, nameserver: ['tcp://{}']}}\ntun: {{enable: true, \
+             dns-hijack: false}}",
+            upstream.local_addr()?
+        ))
         .try_parse()?;
         let local = local_interface()?;
         cfg.general.interface = Some(Interface::Name(local.name.clone()));
@@ -263,19 +277,49 @@ mod tests {
         let original = host.handler().await;
         assert!(matches!(watch.selection, InterfaceSelection::Explicit(_)));
         assert!(Arc::ptr_eq(&watch.resolver, &runtime.dns_resolver));
+
+        // A live TCP upstream makes the actual resolver reset observable.
+        let mut query = op::Message::query();
+        query.add_query(op::Query::query(
+            rr::Name::from_ascii("binding.test.")?,
+            rr::RecordType::TXT,
+        ));
+        let serve = async {
+            let (mut socket, _) = upstream.accept().await?;
+            let mut frame = vec![0; usize::from(socket.read_u16().await?)];
+            socket.read_exact(&mut frame).await?;
+            let mut reply = op::Message::from_vec(&frame)?;
+            reply.metadata.message_type = op::MessageType::Response;
+            let response = reply.to_vec()?;
+            socket.write_u16(response.len().try_into()?).await?;
+            socket.write_all(&response).await?;
+            anyhow::Ok(socket)
+        };
+        let (socket, response) = timeout(Duration::from_secs(3), async {
+            tokio::join!(serve, runtime.dns_resolver.exchange_uncached(&query))
+        })
+        .await?;
+        response?;
+        let mut socket = socket?;
         assert_eq!(watch.refresh(false).await, BindingChange::Unchanged);
-        assert!(watch.resets.lock().await.is_empty());
+        assert!(!watch.observers.lock().await.started());
+        assert!(
+            matches!(socket.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
         assert_eq!(watch.refresh(true).await, BindingChange::Reset);
         // Suspend the watch before the reset gets a chance to run.
+        let observers = Arc::downgrade(&watch.observers);
         drop(watch);
         let restored = host.network_changes();
+        assert!(observers.ptr_eq(&Arc::downgrade(&restored.observers)));
         assert!(!original.binding_changed());
         assert!(Arc::ptr_eq(&restored.resolver, &runtime.dns_resolver));
-        let resets = std::mem::take(&mut *restored.resets.lock().await);
-        for reset in resets {
-            timeout(Duration::from_secs(3), reset)
-                .await?
-                .context("DNS reset task panicked")?;
+        let closed = timeout(Duration::from_secs(3), socket.read(&mut [0]))
+            .await
+            .context("DNS reset left the upstream TCP connection open")?;
+        match closed {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            result => assert_eq!(result?, 0),
         }
 
         restored.publish_binding(stale(&local)).await;
@@ -320,11 +364,36 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn only_rebinds_log_interface_details() -> anyhow::Result<()> {
+        use tracing_subscriber::{layer::SubscriberExt, registry};
+
+        let iface = local_interface()?;
+        let (tx, mut logs) = tokio::sync::broadcast::channel(2);
+        let subscriber = registry().with(crate::EventCollector::new(vec![tx]));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        Diagnostics
+            .observe(&BindingEvent::Reset(iface.name.clone()))
+            .await;
+        assert_eq!(
+            logs.try_recv()?.msg,
+            format!("network changed on outbound interface {}", iface.name)
+        );
+        Diagnostics
+            .observe(&BindingEvent::Rebound(iface.clone()))
+            .await;
+        assert_eq!(
+            logs.try_recv()?.msg,
+            format!("network changed, outbound interface is now {iface}")
+        );
+        Ok(())
+    }
+
     #[derive(Clone)]
     struct NoopResolver;
 
-    impl ResetDns for NoopResolver {
-        async fn reset_connections(&self) {}
+    impl NetworkObserver<BindingEvent> for NoopResolver {
+        async fn observe(&mut self, _: &BindingEvent) {}
     }
 
     #[tokio::test]
@@ -405,8 +474,8 @@ mod tests {
         resume: CancellationToken,
     }
 
-    impl ResetDns for SlowReset {
-        async fn reset_connections(&self) {
+    impl NetworkObserver<BindingEvent> for SlowReset {
+        async fn observe(&mut self, _: &BindingEvent) {
             let (done, completed) = oneshot::channel();
             let _ = self.started.send(completed);
             self.resume.cancelled().await;
@@ -483,16 +552,15 @@ mod tests {
             assert_eq!(watch.refresh(false).await, BindingChange::Unchanged);
             assert_eq!(watch.refresh(true).await, BindingChange::Reset);
             assert_eq!(watch.revision.load(Ordering::Acquire), 1);
-            let second = rx.recv().await.context("missing flap reset")?;
+            assert!(rx.is_empty());
             *iface.write().await = Some(previous);
             assert_eq!(watch.refresh(false).await, BindingChange::Rebound);
-            // Retire the host with two blocked resets and one not yet polled.
+            // Retire the host with a blocked reset and a newer binding queued.
             drop(watch);
-            let third = rx.recv().await.context("missing second rebind reset")?;
+            assert!(rx.is_empty());
             resume.cancel();
             first.await?;
-            second.await?;
-            third.await?;
+            rx.recv().await.context("missing final reset")?.await?;
             assert!(rx.recv().await.is_none());
             anyhow::Ok(())
         };
