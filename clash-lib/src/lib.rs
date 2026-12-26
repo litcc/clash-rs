@@ -489,84 +489,26 @@ pub async fn start(
 
             overrides.apply(&mut config);
             let new_controller_cfg = config.general.controller.clone();
-            let log_level = config.general.log_level;
 
             let old_components = shared_components.read().unwrap().clone();
-            // The new components read the file.
-            old_components.cache_store.flush().await;
-            #[cfg(feature = "tun")]
-            let tun_reload = tun::TunReload::before_bootstrap(
-                &old_components.tun_runner,
-                config.tun.enable,
-            )
-            .await;
-            // Finished even when shutting down: it may already have started
-            // background tasks, which only stopping the components ends.
-            let new_components = match create_components(
+            let new_components = match prepare_reload(
+                &old_components,
                 cwd_clone.clone(),
                 cache_name,
                 config,
-                Some(&old_components),
+                &reload_token,
             )
             .await
             {
-                Ok(c) => Arc::new(c),
+                Ok(components) => components,
                 Err(e) => {
-                    // Shutting down meanwhile: no TUN to bring back.
-                    #[cfg(feature = "tun")]
-                    if !reload_token.is_cancelled() {
-                        tun_reload.bootstrap_failed().await;
-                    }
-                    error!("failed to reload config: {}", e);
                     let _ = done.send(Err(e));
+                    if reload_token.is_cancelled() {
+                        break;
+                    }
                     continue;
                 }
             };
-            #[cfg(feature = "tun")]
-            let previous_tun = tun_reload.suspend().await;
-            // Shutting down meanwhile (stopping the previous TUN may take a
-            // while): activate nothing. Shutdown stops the previous
-            // components, whose TUN is suspended.
-            if reload_token.is_cancelled() {
-                new_components.stop_listeners().await;
-                let _ = done.send(Err(Error::ShuttingDown));
-                break;
-            }
-            let activation = async {
-                #[cfg(feature = "tun")]
-                previous_tun
-                    .start_replacement(&new_components.tun_runner)
-                    .await?;
-                if logging::manages_log_level() {
-                    logging::set_log_level(log_level)?;
-                }
-                Ok::<(), Error>(())
-            }
-            .await;
-            if let Err(e) =
-                new_components.stop_on_failed_activation(activation).await
-            {
-                #[cfg(feature = "tun")]
-                if reload_token.is_cancelled() {
-                    new_components.tun_runner.stop().await;
-                } else {
-                    previous_tun
-                        .activation_failed(&new_components.tun_runner)
-                        .await;
-                }
-                error!("failed to activate reloaded config: {e}");
-                let _ = done.send(Err(e));
-                continue;
-            }
-            // Shutting down while the new TUN started: stop it rather than
-            // switch over.
-            if reload_token.is_cancelled() {
-                #[cfg(feature = "tun")]
-                new_components.tun_runner.stop().await;
-                new_components.stop_listeners().await;
-                let _ = done.send(Err(Error::ShuttingDown));
-                break;
-            }
             let mut failures =
                 new_components.replace_listeners(&old_components).await;
             new_components.events.clear_history();
@@ -670,6 +612,81 @@ pub async fn start(
         let e = process.exec_self();
         error!("failed to restart: {e}");
         return Err(Error::Io(e));
+    }
+    Ok(())
+}
+
+/// Prepare the replacement while keeping the current listeners available.
+/// Finish bootstrap even on shutdown so we can stop any background tasks.
+async fn prepare_reload(
+    old: &RuntimeComponents,
+    cwd: PathBuf,
+    cache_name: &str,
+    config: InternalConfig,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<Arc<RuntimeComponents>> {
+    let log_level = config.general.log_level;
+    // The replacement reads this file.
+    old.cache_store.flush().await;
+    #[cfg(feature = "tun")]
+    let reload =
+        tun::TunReload::before_bootstrap(&old.tun_runner, config.tun.enable).await;
+    let next = match create_components(cwd, cache_name, config, Some(old)).await {
+        Ok(components) => Arc::new(components),
+        Err(e) => {
+            #[cfg(feature = "tun")]
+            reload.bootstrap_failed(shutdown).await;
+            error!("failed to reload config: {e}");
+            return Err(e);
+        }
+    };
+    activate_reload(
+        #[cfg(feature = "tun")]
+        reload,
+        &next,
+        shutdown,
+        || {
+            if logging::manages_log_level() {
+                logging::set_log_level(log_level)?;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(next)
+}
+
+async fn activate_reload(
+    #[cfg(feature = "tun")] reload: tun::TunReload<'_>,
+    next: &RuntimeComponents,
+    shutdown: &tokio_util::sync::CancellationToken,
+    apply_log_level: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    #[cfg(feature = "tun")]
+    let previous = reload.suspend().await;
+    let activation = async {
+        if shutdown.is_cancelled() {
+            return Err(Error::ShuttingDown);
+        }
+        #[cfg(feature = "tun")]
+        previous.start_replacement(&next.tun_runner).await?;
+        apply_log_level()?;
+        if shutdown.is_cancelled() {
+            return Err(Error::ShuttingDown);
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = next.stop_on_failed_activation(activation).await {
+        #[cfg(feature = "tun")]
+        {
+            next.tun_runner.stop().await;
+            previous.restore(shutdown).await;
+        }
+        if !matches!(e, Error::ShuttingDown) {
+            error!("failed to activate reloaded config: {e}");
+        }
+        return Err(e);
     }
     Ok(())
 }

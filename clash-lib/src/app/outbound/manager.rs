@@ -313,6 +313,11 @@ impl OutboundManager {
         self.proxy_health.stop();
     }
 
+    #[cfg(all(test, feature = "tun"))]
+    pub(crate) fn background_tasks_stopped(&self) -> bool {
+        self.proxy_health.shutdown_token().is_cancelled()
+    }
+
     pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {
         &self.proxy_health.unified_delay
     }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use oxi_tun::{Tun, TunOptions};
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 use super::handler::ClashHost;
@@ -62,9 +63,9 @@ impl<'a> TunReload<'a> {
         }
     }
 
-    pub(crate) async fn bootstrap_failed(self) {
+    pub(crate) async fn bootstrap_failed(self, shutdown: &CancellationToken) {
         if let Self::Suspended(previous) = self {
-            previous.restore().await;
+            previous.restore(shutdown).await;
         }
     }
 
@@ -97,15 +98,22 @@ impl SuspendedTun<'_> {
         next.start().await
     }
 
-    pub(crate) async fn activation_failed(self, next: &TunRunner) {
-        next.stop().await;
-        self.restore().await;
-    }
-
-    async fn restore(self) {
-        if let Err(e) = self.0.start().await {
-            error!("failed to restore previous TUN: {e}");
+    pub(crate) async fn restore(self, shutdown: &CancellationToken) {
+        // Dropping a pending start requests rollback. Join the lifecycle task
+        // before returning, even if the device open was already in progress.
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {}
+            result = self.0.start() => {
+                if let Err(e) = result {
+                    error!("failed to restore previous TUN: {e}");
+                }
+                if !shutdown.is_cancelled() {
+                    return;
+                }
+            }
         }
+        self.0.stop().await;
     }
 }
 
@@ -268,53 +276,5 @@ async fn upgrade_is_rejected_during_activation() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", test))]
-#[tokio::test]
-#[ignore = "requires a disposable Linux network namespace with /dev/net/tun"]
-async fn external_fd_survives_runner_restart() -> anyhow::Result<()> {
-    use anyhow::Context;
-    use std::os::fd::IntoRawFd;
-    crate::setup_default_crypto_provider();
-    let fd = oxi_tun::DeviceBuilder::new()
-        .name("reloadfd0")
-        .build_sync()?
-        .into_raw_fd();
-    let present = || -> std::io::Result<bool> {
-        Ok(std::fs::read_to_string("/proc/self/net/dev")?
-            .lines()
-            .any(|line| line.trim_start().starts_with("reloadfd0:")))
-    };
-    assert!(present()?);
-    let cwd = tempfile::tempdir()?;
-    let make_runner = async || -> anyhow::Result<TunRunner> {
-        let cfg = crate::Config::Str(format!(
-            "tun: {{enable: true, device: 'fd://{fd}'}}"
-        ))
-        .try_parse()?;
-        Ok(
-            crate::create_components(cwd.path().into(), "cache.db", cfg, None)
-                .await?
-                .tun_runner,
-        )
-    };
-    let runner = make_runner().await?;
-    runner.start().await?;
-    runner.stop().await;
-    assert!(present()?, "runner dropped the external TUN before restart");
-    runner.start().await?;
-    let next = make_runner().await?;
-    let reload = TunReload::before_bootstrap(&runner, true).await;
-    let previous = reload.suspend().await;
-    previous.start_replacement(&next).await?;
-    let device = runner
-        .inner
-        .external_device()
-        .context("missing retained fd")?;
-    assert!(next.inner.external_device() == Some(device));
-    drop(runner);
-    assert!(present()?);
-    next.stop().await;
-    drop(next);
-    assert!(!present()?);
-    Ok(())
-}
+#[cfg(test)]
+mod reload_tests;
