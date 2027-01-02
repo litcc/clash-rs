@@ -15,6 +15,8 @@ use quinn::{
 };
 type Blake2b256 = Blake2b<U32>;
 
+const SALT_LEN: usize = 8;
+
 thread_local! {
     /// Reused per-thread encryption buffer for `Salamander::try_send`,
     /// avoiding a heap allocation on every transmitted QUIC packet.
@@ -40,24 +42,25 @@ impl SalamanderObfs {
         hasher.update(salt);
         let key: [u8; 32] = hasher.finalize().into();
 
-        let (chunks, remainder) = data.as_chunks_mut::<32>();
-        for chunk in chunks {
-            for (dst, &k) in chunk.iter_mut().zip(key.iter()) {
-                *dst ^= k;
-            }
+        // Release builds optimize for size and keep a byte loop as it is.
+        let (words, remainder) = data.as_chunks_mut::<8>();
+        let key_words = key.as_chunks::<8>().0.iter().cycle();
+        for (dst, k) in words.iter_mut().zip(key_words) {
+            *dst = (u64::from_ne_bytes(*dst) ^ u64::from_ne_bytes(*k)).to_ne_bytes();
         }
-        for (dst, &k) in remainder.iter_mut().zip(key.iter()) {
+        let offset = words.len() % 4 * 8;
+        for (dst, &k) in remainder.iter_mut().zip(&key[offset..]) {
             *dst ^= k;
         }
     }
 
+    /// Appends the datagram for `data` to `out`.
     fn encrypt_into(&self, data: &[u8], out: &mut Vec<u8>) {
-        let salt: [u8; 8] = rand::random::<[u8; 8]>();
-        out.clear();
-        out.reserve(8 + data.len());
+        let salt: [u8; SALT_LEN] = rand::random();
         out.extend_from_slice(&salt);
+        let start = out.len();
         out.extend_from_slice(data);
-        self.obfs(&salt, &mut out[8..]);
+        self.obfs(&salt, &mut out[start..]);
     }
 
     fn decrypt(&self, data: &mut [u8]) {
@@ -107,8 +110,18 @@ impl AsyncUdpSocket for Salamander {
 
     fn try_send(&self, transmit: &Transmit) -> std::io::Result<()> {
         let mut scratch = TX_SCRATCH.try_with(Cell::take).unwrap_or_default();
-        self.obfs.encrypt_into(transmit.contents, &mut scratch);
+        scratch.clear();
         let mut v = transmit.to_owned();
+        match transmit.segment_size {
+            // Each segment leaves as a datagram of its own.
+            Some(size) => {
+                for segment in transmit.contents.chunks(size) {
+                    self.obfs.encrypt_into(segment, &mut scratch);
+                }
+                v.segment_size = Some(size + SALT_LEN);
+            }
+            None => self.obfs.encrypt_into(transmit.contents, &mut scratch),
+        }
         v.contents = &scratch;
         let res = self.inner.try_send(&v);
         // Release unexpectedly huge scratch buffers (e.g. GSO spikes).
@@ -271,6 +284,53 @@ impl AsyncUdpSocket for Salamander {
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
     }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    /// Sizes the receive buffers. The inner socket merges datagrams, and what
+    /// does not fit is lost.
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+}
+
+#[tokio::test]
+async fn segments_survive_the_round_trip() -> anyhow::Result<()> {
+    let socket = || {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        Salamander::new(socket, b"key".to_vec())
+    };
+    let (tx, rx) = (Arc::new(socket()?), socket()?);
+    let segments = tx.max_transmit_segments().min(4);
+    let sent: Vec<u8> = (0..segments * 1200 - 100)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let mut poller = tx.clone().create_io_poller();
+    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
+    tx.try_send(&Transmit {
+        destination: rx.local_addr()?,
+        ecn: None,
+        contents: &sent,
+        segment_size: (segments > 1).then_some(1200),
+        src_ip: None,
+    })?;
+
+    let sent: Vec<_> = sent.chunks(1200).collect();
+    let mut received = Vec::new();
+    while received.len() < sent.len() {
+        let mut buf = vec![0; 1500 * rx.max_receive_segments()];
+        let mut meta = [RecvMeta::default()];
+        let receive = std::future::poll_fn(|cx| {
+            rx.poll_recv(cx, &mut [IoSliceMut::new(&mut buf)], &mut meta)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), receive).await??;
+        let datagrams = buf[..meta[0].len].chunks(meta[0].stride);
+        received.extend(datagrams.map(<[u8]>::to_vec));
+    }
+    assert_eq!(received, sent);
+    Ok(())
 }
 
 #[test]
@@ -301,6 +361,7 @@ fn test_obfs() -> anyhow::Result<()> {
 
     for len in [1usize, 3, 7, 31, 32, 33, 64, 1472] {
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        scratch.clear();
         obfs.encrypt_into(&data, &mut scratch);
         assert_eq!(scratch.len(), 8 + len);
 

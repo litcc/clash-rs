@@ -409,7 +409,8 @@ where
         // Clamp to at least 1 so the `div_ceil` below can neither underflow nor
         // divide by zero when the header does not fit the advertised datagram.
         let max_data_size = max_pkt_size.saturating_sub(fixed_size).max(1);
-        let frag_total = payload.as_ref().len().div_ceil(max_data_size);
+        // An empty datagram is still one packet.
+        let frag_total = payload.as_ref().len().div_ceil(max_data_size).max(1);
         // The fragment count is a u8 on the wire: drop the packet (yield no
         // fragments) rather than send a truncated count.
         let frag_total = u8::try_from(frag_total).unwrap_or_else(|_| {
@@ -573,6 +574,18 @@ fn fragments_drop_packet_needing_over_255_fragments() {
 
     let frags = Fragments::new(1, 1, addr, 1, vec![0u8; 255]);
     assert_eq!(frags.count(), 255);
+}
+
+#[test]
+fn empty_datagram_is_sent() -> anyhow::Result<()> {
+    let addr = SocksAddr::any_ipv4();
+    let mut fragments = Fragments::new(1, 2, addr, 1200, Bytes::new());
+    let packet = fragments
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("nothing was sent"))?;
+    assert!(HysUdpPacket::decode(packet)?.data.is_empty());
+    assert!(fragments.next().is_none());
+    Ok(())
 }
 
 #[test]

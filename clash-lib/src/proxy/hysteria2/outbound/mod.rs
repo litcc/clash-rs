@@ -2,6 +2,7 @@ use super::{
     codec::{self, Fragments, Hy2TcpCodec},
     congestion::{Brutal, DynCongestion, DynController},
     datagram::UdpSession,
+    set_windows,
 };
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
@@ -157,11 +158,7 @@ impl Handler {
                 .map_err(std::io::Error::other)?,
         ));
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-        // quinn's defaults (1.25 MB per stream) cap one stream at ~200 Mbit/s
-        // at 50 ms RTT; match quic-go's larger windows.
-        transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
-        transport.receive_window(quinn::VarInt::from_u32(20 * 1024 * 1024));
-        transport.send_window(20 * 1024 * 1024);
+        set_windows(&mut transport);
 
         let quic_config: Arc<QuicClientConfig> =
             Arc::new(tls_config.try_into().map_err(std::io::Error::other)?);
@@ -724,7 +721,8 @@ impl HysteriaConnection {
                 }
             }
             _ => {
-                tracing::warn!("hysteria2 udp session not found: {}", session_id);
+                // Replies may still arrive after a session ends.
+                tracing::debug!("hysteria2 udp session not found: {}", session_id);
             }
         }
     }

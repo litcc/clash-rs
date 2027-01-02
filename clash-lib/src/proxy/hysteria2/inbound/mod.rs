@@ -50,7 +50,10 @@ use crate::{
     session::{Network, Session, SocksAddr, Type},
 };
 
-use super::codec::{Defragger, Fragments, HysUdpPacket, padding};
+use super::{
+    codec::{Defragger, Fragments, HysUdpPacket, padding},
+    set_windows,
+};
 
 /// The `h3` server connection type over a Quinn transport. Held for the
 /// lifetime of a QUIC connection so its `Drop` (which closes the connection)
@@ -84,6 +87,9 @@ pub(super) fn build_quic_server_config(
                 .try_into()
                 .map_err(std::io::Error::other)?,
         ));
+        set_windows(t);
+        // Every proxied TCP connection is a stream; quinn allows 100.
+        t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024));
         t.datagram_receive_buffer_size(Some(16 * 1024 * 1024));
         t.datagram_send_buffer_size(16 * 1024 * 1024);
     }
@@ -502,6 +508,8 @@ async fn handle_tcp_stream(
     // corrupt the first bytes of the proxied connection.
     let parts = framed_recv.into_parts();
     let stream = join_prefixed(&parts.read_buf, parts.io, framed_send.into_inner());
+    // Not needed for the lifetime of the connection.
+    drop(parts.read_buf);
 
     let sess = Session {
         network: Network::Tcp,
